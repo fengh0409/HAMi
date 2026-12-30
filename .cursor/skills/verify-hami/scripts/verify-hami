@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# Drive a disposable HAMi scheduler against a local Kubernetes API server.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$SKILL_DIR/../../.." && pwd)"
+RUN_ID="${HAMI_VERIFY_RUN_ID:-default}"
+RUN_DIR="${HAMI_VERIFY_RUN_DIR:-/tmp/hami-verify-$RUN_ID}"
+EVIDENCE_DIR="${HAMI_VERIFY_EVIDENCE_DIR:-/tmp/hami-verify-evidence/$RUN_ID}"
+HTTP_PORT="${HAMI_VERIFY_HTTP_PORT:-18080}"
+EXTENDER_PORT="${HAMI_VERIFY_EXTENDER_PORT:-19444}"
+METRICS_PORT="${HAMI_VERIFY_METRICS_PORT:-19395}"
+K8S_VERSION="${HAMI_VERIFY_K8S_VERSION:-1.37.0}"
+APISERVER_SESSION="hami-verify-apiserver-$RUN_ID"
+SCHEDULER_SESSION="hami-verify-scheduler-$RUN_ID"
+
+usage() {
+  cat <<'EOF'
+usage: verify-hami <command> [args]
+
+commands:
+  launch                         start API server, seed the GPU node, start scheduler
+  doctor                         read-only health check of this run
+  drive <feature>                run one mapped feature and write evidence
+  cleanup                        stop processes this run started; keep evidence
+  evidence-dir                   print the evidence directory
+EOF
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "missing command: $1" >&2
+    exit 1
+  }
+}
+
+kube() {
+  KUBECONFIG="$RUN_DIR/kubeconfig" kubectl "$@"
+}
+
+wait_http() {
+  local url="$1"
+  local i
+  for i in $(seq 1 40); do
+    if curl -sf "$url" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timed out waiting for $url" >&2
+  return 1
+}
+
+ensure_tmux_session() {
+  local name="$1"
+  local cwd="$2"
+  tmux has-session -t "=$name" 2>/dev/null || tmux new-session -d -s "$name" -c "$cwd" -- "${SHELL:-zsh}" -l
+}
+
+cmd_launch() {
+  need go
+  need kubectl
+  need curl
+  need tmux
+  need python3
+  mkdir -p "$RUN_DIR" "$EVIDENCE_DIR"
+
+  if [[ ! -x "$REPO_ROOT/bin/scheduler" ]]; then
+    (cd "$REPO_ROOT" && go build -o bin/scheduler ./cmd/scheduler)
+  fi
+
+  export PATH="$PATH:$(go env GOPATH)/bin"
+  if ! command -v setup-envtest >/dev/null 2>&1; then
+    go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+  fi
+  local assets
+  assets="$(setup-envtest use --os "$(go env GOOS)" --arch "$(go env GOARCH)" "$K8S_VERSION" -p path)"
+
+  (cd "$SKILL_DIR/scripts/apiserver" && go build -o "$RUN_DIR/start-apiserver" .)
+
+  if tmux has-session -t "=$APISERVER_SESSION" 2>/dev/null; then
+    echo "refusing to launch: tmux session $APISERVER_SESSION already exists" >&2
+    exit 1
+  fi
+  ensure_tmux_session "$APISERVER_SESSION" "$RUN_DIR"
+  tmux send-keys -t "$APISERVER_SESSION:0.0" "export KUBEBUILDER_ASSETS='$assets'; '$RUN_DIR/start-apiserver' '$RUN_DIR/kubeconfig' > '$RUN_DIR/apiserver.log' 2>&1" C-m
+
+  local i
+  for i in $(seq 1 40); do
+    if [[ -f "$RUN_DIR/kubeconfig" ]] && kube get --raw /healthz >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+  kube get --raw /healthz >/dev/null
+
+  kube apply -f "$SKILL_DIR/fixtures/node.yaml"
+  kube patch node verify-gpu-node --subresource=status --type=merge -p '{"status":{"allocatable":{"nvidia.com/gpu":"10","cpu":"8","memory":"16Gi","pods":"110"},"capacity":{"nvidia.com/gpu":"10","cpu":"8","memory":"16Gi","pods":"110"},"conditions":[{"type":"Ready","status":"True","reason":"Verify","lastHeartbeatTime":"2026-12-30T00:00:00Z","lastTransitionTime":"2026-12-30T00:00:00Z"}]}}'
+
+  if tmux has-session -t "=$SCHEDULER_SESSION" 2>/dev/null; then
+    echo "refusing to launch: tmux session $SCHEDULER_SESSION already exists" >&2
+    exit 1
+  fi
+  ensure_tmux_session "$SCHEDULER_SESSION" "$REPO_ROOT"
+  tmux send-keys -t "$SCHEDULER_SESSION:0.0" "export KUBECONFIG='$RUN_DIR/kubeconfig'; '$REPO_ROOT/bin/scheduler' --http_bind=127.0.0.1:$HTTP_PORT --extender-bind=127.0.0.1:$EXTENDER_PORT --metrics-bind-address=127.0.0.1:$METRICS_PORT --device-config-file='$SKILL_DIR/fixtures/device-config.yaml' --device-plugin-namespace=hami-system --device-plugin-service-account=hami-device-plugin --leader-elect=false -v=4 > '$RUN_DIR/scheduler.log' 2>&1" C-m
+
+  wait_http "http://127.0.0.1:$HTTP_PORT/healthz"
+
+  for i in $(seq 1 30); do
+    if grep -q 'Node device added' "$RUN_DIR/scheduler.log" && grep -q 'verify-gpu-node' "$RUN_DIR/scheduler.log"; then
+      echo "ready run=$RUN_ID kubeconfig=$RUN_DIR/kubeconfig health=http://127.0.0.1:$HTTP_PORT/healthz extender=http://127.0.0.1:$EXTENDER_PORT"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "scheduler started but verify-gpu-node was not registered" >&2
+  tail -40 "$RUN_DIR/scheduler.log" >&2
+  exit 1
+}
+
+cmd_doctor() {
+  need kubectl
+  need curl
+  [[ -f "$RUN_DIR/kubeconfig" ]] || { echo "doctor: missing $RUN_DIR/kubeconfig" >&2; exit 1; }
+  kube get --raw /healthz >/dev/null
+  curl -sf "http://127.0.0.1:$HTTP_PORT/healthz" >/dev/null
+  tmux has-session -t "=$APISERVER_SESSION" 2>/dev/null
+  tmux has-session -t "=$SCHEDULER_SESSION" 2>/dev/null
+  local gpu
+  gpu="$(kube get node verify-gpu-node -o jsonpath='{.status.allocatable.nvidia\.com/gpu}')"
+  [[ "$gpu" == "10" ]] || { echo "doctor: verify-gpu-node allocatable nvidia.com/gpu=$gpu, want 10" >&2; exit 1; }
+  grep -q 'Node device added' "$RUN_DIR/scheduler.log"
+  echo "doctor ok run=$RUN_ID node=verify-gpu-node gpu=$gpu health=http://127.0.0.1:$HTTP_PORT/healthz"
+}
+
+extender() {
+  local path="$1"
+  local body="$2"
+  curl -sS -X POST "http://127.0.0.1:$EXTENDER_PORT$path" -H 'Content-Type: application/json' --data "$body"
+}
+
+pod_json() {
+  kube get pod "$1" -o json
+}
+
+filter_pod() {
+  local name="$1"
+  python3 - "$name" "$EXTENDER_PORT" <<'PY'
+import json, os, subprocess, sys, urllib.request
+name, port = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+pod = json.loads(subprocess.check_output(["kubectl", "get", "pod", name, "-o", "json"], env=env))
+pod.get("metadata", {}).pop("managedFields", None)
+body = json.dumps({"Pod": pod, "NodeNames": ["verify-gpu-node"]}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/filter", data=body, headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    sys.stdout.write(resp.read().decode())
+PY
+}
+
+bind_pod() {
+  local name="$1"
+  python3 - "$name" "$EXTENDER_PORT" <<'PY'
+import json, os, subprocess, sys, urllib.request
+name, port = sys.argv[1], sys.argv[2]
+pod = json.loads(subprocess.check_output(["kubectl", "get", "pod", name, "-o", "json"], env=os.environ.copy()))
+body = json.dumps({
+    "PodName": pod["metadata"]["name"],
+    "PodNamespace": pod["metadata"]["namespace"],
+    "PodUID": pod["metadata"]["uid"],
+    "Node": "verify-gpu-node",
+}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/bind", data=body, headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    sys.stdout.write(resp.read().decode())
+PY
+}
+
+save_evidence() {
+  local feature="$1"
+  local name="$2"
+  mkdir -p "$EVIDENCE_DIR/$feature"
+  printf '%s\n' "$3" > "$EVIDENCE_DIR/$feature/$name"
+}
+
+cmd_drive() {
+  local feature="${1:-}"
+  cmd_doctor >/dev/null
+  export KUBECONFIG="$RUN_DIR/kubeconfig"
+  mkdir -p "$EVIDENCE_DIR/$feature"
+  case "$feature" in
+    schedule-gpu-pod)
+      kube apply -f "$SKILL_DIR/fixtures/gpu-pod.yaml"
+      local filter bind
+      filter="$(filter_pod gpu-pod)"
+      save_evidence schedule-gpu-pod filter.json "$filter"
+      echo "$filter" | grep -q 'verify-gpu-node'
+      bind="$(bind_pod gpu-pod)"
+      save_evidence schedule-gpu-pod bind.json "$bind"
+      echo "$bind" | grep -q '"Error":""'
+      kube get pod gpu-pod -o json > "$EVIDENCE_DIR/schedule-gpu-pod/pod.json"
+      kube get node verify-gpu-node -o json > "$EVIDENCE_DIR/schedule-gpu-pod/node.json"
+      python3 - <<'PY'
+import json, os
+pod = json.load(open(os.environ["EVIDENCE_DIR"] + "/schedule-gpu-pod/pod.json"))
+node = json.load(open(os.environ["EVIDENCE_DIR"] + "/schedule-gpu-pod/node.json"))
+assert pod["spec"].get("nodeName") == "verify-gpu-node", pod["spec"].get("nodeName")
+ann = pod["metadata"].get("annotations", {})
+assert ann.get("hami.io/vgpu-node") == "verify-gpu-node", ann
+assert "GPU-verify-0,NVIDIA,3000,30" in ann.get("hami.io/vgpu-devices-allocated", ""), ann
+assert ann.get("hami.io/bind-phase") == "allocating", ann
+lock = node["metadata"].get("annotations", {}).get("hami.io/mutex.lock", "")
+assert lock.endswith(",default,gpu-pod"), lock
+print("schedule-gpu-pod passed")
+PY
+      ;;
+    share-gpu)
+      kube apply -f "$SKILL_DIR/fixtures/gpu-pod.yaml"
+      filter_pod gpu-pod >/dev/null
+      bind_pod gpu-pod >/dev/null
+      # The NVIDIA device plugin releases hami.io/mutex.lock after Allocate.
+      # This stand-in has no device plugin, so the driver performs that release
+      # before the second Pod binds.
+      kube annotate node verify-gpu-node hami.io/mutex.lock- --overwrite
+      kube apply -f "$SKILL_DIR/fixtures/gpu-pod-share.yaml"
+      local filter bind
+      filter="$(filter_pod gpu-pod-share)"
+      save_evidence share-gpu filter.json "$filter"
+      echo "$filter" | grep -q 'verify-gpu-node'
+      bind="$(bind_pod gpu-pod-share)"
+      save_evidence share-gpu bind.json "$bind"
+      echo "$bind" | grep -q '"Error":""'
+      kube get pod gpu-pod-share -o json > "$EVIDENCE_DIR/share-gpu/pod.json"
+      python3 - <<'PY'
+import json, os
+pod = json.load(open(os.environ["EVIDENCE_DIR"] + "/share-gpu/pod.json"))
+assert pod["spec"].get("nodeName") == "verify-gpu-node"
+ann = pod["metadata"].get("annotations", {})
+assert "GPU-verify-0,NVIDIA,3000,30" in ann.get("hami.io/vgpu-devices-allocated", ""), ann
+print("share-gpu passed")
+PY
+      ;;
+    reject-oversized-memory)
+      kube apply -f "$SKILL_DIR/fixtures/gpu-pod-too-big.yaml"
+      local filter
+      filter="$(filter_pod gpu-pod-too-big)"
+      save_evidence reject-oversized-memory filter.json "$filter"
+      python3 - "$filter" <<'PY'
+import json, sys
+result = json.loads(sys.argv[1])
+nodes = result.get("NodeNames") or []
+failed = result.get("FailedNodes") or {}
+assert "verify-gpu-node" not in nodes, result
+assert failed or result.get("Error"), result
+print("reject-oversized-memory passed")
+PY
+      kube get pod gpu-pod-too-big -o json > "$EVIDENCE_DIR/reject-oversized-memory/pod.json"
+      ;;
+    *)
+      echo "unknown feature: $feature" >&2
+      echo "known: schedule-gpu-pod share-gpu reject-oversized-memory" >&2
+      exit 1
+      ;;
+  esac
+  echo "evidence $EVIDENCE_DIR/$feature"
+}
+
+cmd_cleanup() {
+  tmux has-session -t "=$SCHEDULER_SESSION" 2>/dev/null && tmux kill-session -t "=$SCHEDULER_SESSION" || true
+  tmux has-session -t "=$APISERVER_SESSION" 2>/dev/null && tmux kill-session -t "=$APISERVER_SESSION" || true
+  echo "cleanup done run=$RUN_ID evidence=$EVIDENCE_DIR"
+}
+
+export EVIDENCE_DIR
+export KUBECONFIG="${KUBECONFIG:-}"
+
+case "${1:-}" in
+  launch) cmd_launch ;;
+  doctor) cmd_doctor ;;
+  drive) shift; cmd_drive "${1:-}" ;;
+  cleanup) cmd_cleanup ;;
+  evidence-dir) echo "$EVIDENCE_DIR" ;;
+  *) usage; exit 2 ;;
+esac
